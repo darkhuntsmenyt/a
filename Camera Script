@@ -1,0 +1,476 @@
+--[[
+	  █████╗ ███████╗███████╗███████╗████████╗     ██████╗ ██╗   ██╗ █████╗ ██████╗ ██████╗ ██╗   ██╗
+	 ██╔══██╗██╔════╝██╔════╝██╔════╝╚══██╔══╝    ██╔═══██╗██║   ██║██╔══██╗██╔══██╗██╔══██╗╚██╗ ██╔╝
+	 ███████║███████╗███████╗█████╗     ██║       ██║   ██║██║   ██║███████║██████╔╝██████╔╝ ╚████╔╝ 
+	 ██╔══██║╚════██║╚════██║██╔══╝     ██║       ██║▄▄ ██║██║   ██║██╔══██║██╔══██╗██╔══██╗  ╚██╔╝  
+	 ██║  ██║███████║███████║███████╗   ██║       ╚██████╔╝╚██████╔╝██║  ██║██║  ██║██║  ██║   ██║   
+	 ╚═╝  ╚═╝╚══════╝╚══════╝╚══════╝   ╚═╝        ╚══▀▀═╝  ╚═════╝ ╚═╝  ╚═╝╚═╝  ╚═╝╚═╝  ╚═╝   ╚═╝   
+
+	 Vehicle Camera Controller
+	 Developed by Asset Quarry
+]]
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+
+local Player = Players.LocalPlayer
+local Camera = workspace.CurrentCamera
+
+local Gui = script.Parent
+local Car = Gui:WaitForChild("Car").Value
+local Body = Car:WaitForChild("Body")
+local DriveSeat = Car:WaitForChild("DriveSeat")
+
+local MobileCamButton = Gui
+	:WaitForChild("MobileSupport")
+	:WaitForChild("GUI")
+	:WaitForChild("Centre")
+	:WaitForChild("Cam")
+
+local CONFIG = {
+	RenderName = "AssetQuarryVehicleCamera",
+
+	-- CamR is reverse-only.
+	-- Cam4, Cam5, Cam6, etc. are auto-detected if placed under car.Body.
+	BaseCameraNames = { "Cam", "Cam1", "Cam2", "Cam3" },
+	ReverseCameraName = "CamR",
+
+	DefaultFOV = 70,
+	ReverseFOV = 65,
+	FixedCameraFOV = 75,
+
+	CycleKey = Enum.KeyCode.C,
+	ReverseKey = Enum.KeyCode.V,
+	ControllerCycleKey = Enum.KeyCode.ButtonR1,
+	ControllerReverseKey = Enum.KeyCode.ButtonL1,
+
+	-- GUI visibility rules.
+	-- Example below: script.Parent.AssetQuarry_Vehicle_HUD is hidden only when camera view is Cam2.
+	HideGuiInCameraViews = {
+		AssetQuarry_Vehicle_HUD = {
+			Cam2 = true,
+		},
+	},
+
+	Chase = {
+		-- X = 0 keeps chase cam centered by default.
+		OriginOffset = Vector3.new(0, 2.9, 0),
+
+		Height = 3.45,
+		LookAhead = 6.5,
+
+		DistanceMin = 7.5,
+		DistanceMax = 8.5,
+		DistanceGrowth = 0.0008,
+
+		Smoothness = 11,
+		ReturnSpeed = 4.5,
+		MaxRoll = math.rad(3.5),
+
+		FOVGrowth = 0.004,
+		FOVMax = 74,
+	},
+
+	Mouse = {
+		ChaseYawSpeed = 0.006,
+	},
+}
+
+local connections = {}
+local cleaned = false
+
+local fixedCameras = {}
+local reverseCamera = nil
+local modes = {}
+
+local originalGuiStates = {}
+
+local state = {
+	modeIndex = 1,
+	reverseHeld = false,
+	rightMouseHeld = false,
+
+	chaseYaw = 0,
+	chaseCFrame = nil,
+}
+
+local function connect(signal, callback)
+	local connection = signal:Connect(callback)
+	table.insert(connections, connection)
+	return connection
+end
+
+local function isCameraObject(object)
+	return object and (object:IsA("BasePart") or object:IsA("Attachment") or object:IsA("Camera"))
+end
+
+local function getCameraCFrame(object)
+	if not isCameraObject(object) then
+		return nil
+	end
+
+	if object:IsA("BasePart") then
+		return object:GetRenderCFrame()
+	end
+
+	if object:IsA("Attachment") then
+		return object.WorldCFrame
+	end
+
+	return object.CFrame
+end
+
+local function findCameraByName(name)
+	local directChild = Body:FindFirstChild(name)
+
+	if isCameraObject(directChild) then
+		return directChild
+	end
+
+	for _, object in ipairs(Body:GetDescendants()) do
+		if object.Name == name and isCameraObject(object) then
+			return object
+		end
+	end
+
+	return nil
+end
+
+local function getCameraNumber(name)
+	return tonumber(name:match("^Cam(%d+)$"))
+end
+
+local function buildFixedCameraList()
+	local seen = {}
+	local list = {}
+
+	local function addCamera(object)
+		if isCameraObject(object) and not seen[object] then
+			seen[object] = true
+			table.insert(list, object)
+		end
+	end
+
+	for _, name in ipairs(CONFIG.BaseCameraNames) do
+		addCamera(findCameraByName(name))
+	end
+
+	local numbered = {}
+
+	for _, object in ipairs(Body:GetDescendants()) do
+		if isCameraObject(object) and getCameraNumber(object.Name) then
+			table.insert(numbered, object)
+		end
+	end
+
+	table.sort(numbered, function(a, b)
+		return getCameraNumber(a.Name) < getCameraNumber(b.Name)
+	end)
+
+	for _, object in ipairs(numbered) do
+		addCamera(object)
+	end
+
+	return list
+end
+
+local function buildModes()
+	fixedCameras = buildFixedCameraList()
+	reverseCamera = findCameraByName(CONFIG.ReverseCameraName)
+
+	modes = {
+		{ Type = "TPV", Object = nil, CameraName = "CHASE" },
+	}
+
+	for _, object in ipairs(fixedCameras) do
+		table.insert(modes, {
+			Type = "FIXED",
+			Object = object,
+			CameraName = object.Name,
+		})
+	end
+end
+
+local function currentMode()
+	return modes[state.modeIndex] or modes[1]
+end
+
+local function clamp(value, minValue, maxValue)
+	return math.max(minValue, math.min(maxValue, value))
+end
+
+local function lerpNumber(a, b, alpha)
+	return a + (b - a) * alpha
+end
+
+local function smoothingAlpha(dt, strength)
+	return 1 - math.exp(-dt * strength)
+end
+
+local function resetMouseBehavior()
+	if not state.rightMouseHeld then
+		UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+	end
+end
+
+local function getGuiVisibilityProperty(object)
+	if object:IsA("ScreenGui") or object:IsA("BillboardGui") or object:IsA("SurfaceGui") then
+		return "Enabled"
+	end
+
+	if object:IsA("GuiObject") then
+		return "Visible"
+	end
+
+	return nil
+end
+
+local function setGuiObjectVisible(object, visible)
+	local property = getGuiVisibilityProperty(object)
+
+	if not property then
+		return
+	end
+
+	if not originalGuiStates[object] then
+		originalGuiStates[object] = {
+			Property = property,
+			Value = object[property],
+		}
+	end
+
+	object[property] = visible
+end
+
+local function restoreGuiVisibility()
+	for object, data in pairs(originalGuiStates) do
+		if object and object.Parent then
+			object[data.Property] = data.Value
+		end
+	end
+end
+
+local function updateConfiguredGuiVisibility()
+	local mode = currentMode()
+	local cameraName = mode and mode.CameraName or "CHASE"
+
+	for guiName, hiddenCameraNames in pairs(CONFIG.HideGuiInCameraViews) do
+		local guiObject = Gui:FindFirstChild(guiName)
+
+		if guiObject then
+			local shouldHide = hiddenCameraNames[cameraName] == true
+			setGuiObjectVisible(guiObject, not shouldHide)
+		end
+	end
+end
+
+local function setMode(index)
+	state.modeIndex = ((index - 1) % #modes) + 1
+	state.rightMouseHeld = false
+	state.chaseYaw = 0
+
+	resetMouseBehavior()
+	updateConfiguredGuiVisibility()
+end
+
+local function cycleMode()
+	setMode(state.modeIndex + 1)
+end
+
+connect(UserInputService.InputBegan, function(input, gameProcessed)
+	if gameProcessed then
+		return
+	end
+
+	if input.KeyCode == CONFIG.CycleKey or input.KeyCode == CONFIG.ControllerCycleKey then
+		cycleMode()
+		return
+	end
+
+	if input.KeyCode == CONFIG.ReverseKey or input.KeyCode == CONFIG.ControllerReverseKey then
+		state.reverseHeld = true
+		return
+	end
+
+	if input.UserInputType == Enum.UserInputType.MouseButton2 then
+		state.rightMouseHeld = true
+		UserInputService.MouseBehavior = Enum.MouseBehavior.LockCurrentPosition
+	end
+end)
+
+connect(UserInputService.InputEnded, function(input)
+	if input.KeyCode == CONFIG.ReverseKey or input.KeyCode == CONFIG.ControllerReverseKey then
+		state.reverseHeld = false
+		return
+	end
+
+	if input.UserInputType == Enum.UserInputType.MouseButton2 then
+		state.rightMouseHeld = false
+		resetMouseBehavior()
+	end
+end)
+
+connect(UserInputService.InputChanged, function(input)
+	if input.UserInputType ~= Enum.UserInputType.MouseMovement then
+		return
+	end
+
+	if not state.rightMouseHeld then
+		return
+	end
+
+	local mode = currentMode()
+
+	if mode.Type == "TPV" then
+		state.chaseYaw -= input.Delta.X * CONFIG.Mouse.ChaseYawSpeed
+	end
+end)
+
+connect(MobileCamButton.Activated, cycleMode)
+
+local function updateReverseCamera()
+	local cf = getCameraCFrame(reverseCamera)
+
+	if not cf then
+		return false
+	end
+
+	Camera.CameraType = Enum.CameraType.Scriptable
+	Camera.CFrame = cf
+	Camera.FieldOfView = CONFIG.ReverseFOV
+	return true
+end
+
+local function updateFixedCamera(mode)
+	local cf = getCameraCFrame(mode.Object)
+
+	if not cf then
+		setMode(1)
+		return
+	end
+
+	Camera.CameraType = Enum.CameraType.Scriptable
+	Camera.CFrame = cf
+	Camera.FieldOfView = CONFIG.FixedCameraFOV
+end
+
+local function updateChaseCamera(dt)
+	local seatCF = DriveSeat:GetRenderCFrame()
+	local velocity = DriveSeat.AssemblyLinearVelocity
+	local speed = velocity.Magnitude
+
+	if not state.rightMouseHeld then
+		state.chaseYaw = lerpNumber(state.chaseYaw, 0, smoothingAlpha(dt, CONFIG.Chase.ReturnSpeed))
+	end
+
+	local distance = clamp(
+		CONFIG.Chase.DistanceMin + speed * CONFIG.Chase.DistanceGrowth,
+		CONFIG.Chase.DistanceMin,
+		CONFIG.Chase.DistanceMax
+	)
+
+	local origin = seatCF:PointToWorldSpace(CONFIG.Chase.OriginOffset)
+	local cameraRotation = seatCF.Rotation * CFrame.Angles(0, state.chaseYaw, 0)
+
+	local cameraPosition =
+		origin
+	- cameraRotation.LookVector * distance
+		+ Vector3.new(0, CONFIG.Chase.Height, 0)
+
+	local lookTarget = origin + seatCF.LookVector * CONFIG.Chase.LookAhead
+
+	local roll = -DriveSeat.Steer * clamp(speed / 95, 0, 1) * CONFIG.Chase.MaxRoll
+	local desired = CFrame.lookAt(cameraPosition, lookTarget, Vector3.yAxis) * CFrame.Angles(0, 0, roll)
+
+	local alpha = smoothingAlpha(dt, CONFIG.Chase.Smoothness)
+	state.chaseCFrame = state.chaseCFrame and state.chaseCFrame:Lerp(desired, alpha) or desired
+
+	Camera.CameraType = Enum.CameraType.Scriptable
+	Camera.CFrame = state.chaseCFrame
+	Camera.FieldOfView = clamp(
+		CONFIG.DefaultFOV + speed * CONFIG.Chase.FOVGrowth,
+		CONFIG.DefaultFOV,
+		CONFIG.Chase.FOVMax
+	)
+end
+
+local function restoreCamera()
+	UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+
+	Camera.CameraType = Enum.CameraType.Custom
+	Camera.FieldOfView = CONFIG.DefaultFOV
+
+	local character = Player.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+
+	if humanoid then
+		Camera.CameraSubject = humanoid
+	end
+
+	Player.CameraMaxZoomDistance = 300
+end
+
+local function cleanup()
+	if cleaned then
+		return
+	end
+
+	cleaned = true
+
+	RunService:UnbindFromRenderStep(CONFIG.RenderName)
+
+	for _, connection in ipairs(connections) do
+		connection:Disconnect()
+	end
+
+	restoreGuiVisibility()
+	restoreCamera()
+end
+
+local function step(dt)
+	if cleaned then
+		return
+	end
+
+	if not Car.Parent or not DriveSeat.Parent then
+		cleanup()
+		return
+	end
+
+	Player.CameraMaxZoomDistance = 1
+
+	if state.reverseHeld and reverseCamera then
+		if updateReverseCamera() then
+			return
+		end
+	end
+
+	local mode = currentMode()
+
+	if mode.Type == "TPV" then
+		updateChaseCamera(dt)
+	elseif mode.Type == "FIXED" then
+		updateFixedCamera(mode)
+	end
+end
+
+connect(DriveSeat.ChildRemoved, function(child)
+	if child.Name == "SeatWeld" then
+		cleanup()
+	end
+end)
+
+local character = Player.Character or Player.CharacterAdded:Wait()
+local humanoid = character:FindFirstChildOfClass("Humanoid") or character:WaitForChild("Humanoid")
+
+connect(humanoid.Died, cleanup)
+
+buildModes()
+setMode(1)
+
+RunService:BindToRenderStep(
+	CONFIG.RenderName,
+	Enum.RenderPriority.Camera.Value + 1,
+	step
+)
